@@ -53,6 +53,38 @@ module LlmClient
       )
     end
 
+    # Convenience constructor for Google Gemini's native `generateContent` API.
+    def self.gemini(
+      model : String = "gemini-2.5-flash",
+      api_key : String = ENV["GEMINI_API_KEY"]? || "",
+      base_url : String = "https://generativelanguage.googleapis.com/v1beta",
+      timeout_seconds : Int32 = 90,
+    ) : self
+      new(
+        base_url: base_url,
+        model: model,
+        api_key: api_key,
+        timeout_seconds: timeout_seconds,
+        api_format: ApiFormat::Gemini
+      )
+    end
+
+    # Convenience constructor for OpenAI's Responses API (`/v1/responses`).
+    def self.openai_responses(
+      model : String = "gpt-5.1",
+      api_key : String = ENV["OPENAI_API_KEY"]? || "",
+      base_url : String = "https://api.openai.com/v1",
+      timeout_seconds : Int32 = 90,
+    ) : self
+      new(
+        base_url: base_url,
+        model: model,
+        api_key: api_key,
+        timeout_seconds: timeout_seconds,
+        api_format: ApiFormat::OpenAIResponses
+      )
+    end
+
     # Quick connectivity check against `{base_url}/models` (falls back to a tiny
     # completion ping if `/models` isn't implemented by a custom proxy).
     def test_connection : Tuple(Bool, String)
@@ -109,11 +141,11 @@ module LlmClient
     # Executes a `ToolCall` against `registry` and wraps the result as a `role: "tool"` `Message`.
     def execute_tool_call(call : ToolCall, registry : LLM::ToolRegistry) : Message
       result = registry.invoke(call.name, call.arguments_json)
-      Message.new("tool", result.content, tool_call_id: call.id)
+      Message.new("tool", result.content, tool_call_id: call.id, tool_name: call.name)
     end
 
-    # Sends a chat request (OpenAI `/chat/completions` or Anthropic `/messages`)
-    # with optional tool definitions.
+    # Sends a chat request (OpenAI `/chat/completions`, OpenAI `/responses`,
+    # Anthropic `/messages`, or Google Gemini `:generateContent`) with optional tool definitions.
     def chat(
       messages : Array(Message),
       tools : Array(ToolSpec) = [] of ToolSpec,
@@ -122,14 +154,19 @@ module LlmClient
     ) : CompletionResult
       raise Error.new("LLM provider not configured (check Base URL, Model, and API Key).") unless @config.ready?
 
-      if @config.anthropic?
-        body = build_anthropic_request_body(messages, tools, temperature, max_tokens)
-        uri = URI.parse(endpoint_url("/messages"))
-      else
-        body = build_request_body(messages, tools, temperature, max_tokens)
-        uri = URI.parse(endpoint_url("/chat/completions"))
-      end
+      format = @config.resolved_api_format
+      body, url = case format
+                  when .anthropic?
+                    {build_anthropic_request_body(messages, tools, temperature, max_tokens), endpoint_url("/messages")}
+                  when .gemini?
+                    {build_gemini_request_body(messages, tools, temperature, max_tokens), gemini_endpoint_url}
+                  when .open_ai_responses?
+                    {build_responses_request_body(messages, tools, temperature, max_tokens), endpoint_url("/responses")}
+                  else
+                    {build_request_body(messages, tools, temperature, max_tokens), endpoint_url("/chat/completions")}
+                  end
 
+      uri = URI.parse(url)
       client = build_http_client(uri)
 
       begin
@@ -141,8 +178,13 @@ module LlmClient
           raise Error.new("LLM HTTP #{res.status_code}: #{detail}")
         end
 
-        if @config.anthropic?
+        case format
+        when .anthropic?
           parse_anthropic_completion(res.body)
+        when .gemini?
+          parse_gemini_completion(res.body)
+        when .open_ai_responses?
+          parse_responses_completion(res.body)
         else
           parse_completion(res.body, parse_inline_tools: !tools.empty?)
         end
@@ -235,13 +277,22 @@ module LlmClient
       client
     end
 
+    private def gemini_endpoint_url : String
+      base = @config.base_url.strip.rstrip('/')
+      return base if base.downcase.ends_with?(":generatecontent")
+      "#{base}/models/#{@config.model.strip}:generateContent"
+    end
+
     private def auth_headers : HTTP::Headers
       h = HTTP::Headers.new
       key = @config.api_key.strip
-      if @config.anthropic?
+      case @config.resolved_api_format
+      when .anthropic?
         h["x-api-key"] = key unless key.empty?
         ver = @config.anthropic_version.strip
         h["anthropic-version"] = ver.empty? ? Config::DEFAULT_ANTHROPIC_VERSION : ver
+      when .gemini?
+        h["x-goog-api-key"] = key unless key.empty?
       else
         h["Authorization"] = "Bearer #{key}" unless key.empty?
       end
@@ -517,6 +568,321 @@ module LlmClient
       CompletionResult.new(text_parts.join, calls, stop_reason, in_tok, out_tok)
     rescue ex : JSON::ParseException
       raise Error.new("Invalid JSON from Anthropic provider: #{ex.message}")
+    end
+
+    private def build_gemini_request_body(
+      messages : Array(Message),
+      tools : Array(ToolSpec),
+      temperature : Float64,
+      max_tokens : Int32,
+    ) : String
+      system_parts = [] of String
+      non_system = [] of Message
+      tool_names_by_id = {} of String => String
+
+      messages.each do |msg|
+        if msg.role == "system"
+          if c = msg.content
+            system_parts << c unless c.empty?
+          end
+        else
+          msg.tool_calls.each { |tc| tool_names_by_id[tc.id] = tc.name }
+          non_system << msg
+        end
+      end
+
+      JSON.build do |json|
+        json.object do
+          unless system_parts.empty?
+            json.field "systemInstruction" do
+              json.object do
+                json.field "parts" do
+                  json.array do
+                    json.object { json.field "text", system_parts.join("\n\n") }
+                  end
+                end
+              end
+            end
+          end
+
+          json.field "contents" do
+            json.array do
+              idx = 0
+              while idx < non_system.size
+                msg = non_system[idx]
+                if msg.role == "tool"
+                  json.object do
+                    json.field "role", "user"
+                    json.field "parts" do
+                      json.array do
+                        while idx < non_system.size && non_system[idx].role == "tool"
+                          tmsg = non_system[idx]
+                          fn_name = tmsg.tool_name || (tmsg.tool_call_id ? tool_names_by_id[tmsg.tool_call_id]? : nil) || "tool"
+                          write_gemini_function_response(json, fn_name, tmsg.content || "")
+                          idx += 1
+                        end
+                      end
+                    end
+                  end
+                  next
+                end
+
+                write_gemini_message(json, msg)
+                idx += 1
+              end
+            end
+          end
+
+          json.field "generationConfig" do
+            json.object do
+              json.field "temperature", temperature
+              json.field "maxOutputTokens", max_tokens
+            end
+          end
+
+          unless tools.empty?
+            json.field "tools" do
+              json.array do
+                json.object do
+                  json.field "functionDeclarations" do
+                    json.array do
+                      tools.each do |t|
+                        json.object do
+                          json.field "name", t.name
+                          json.field "description", t.description
+                          json.field "parameters" do
+                            json.raw t.parameters_json
+                          end
+                        end
+                      end
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+
+    private def write_gemini_message(json : JSON::Builder, msg : Message) : Nil
+      role = msg.role == "assistant" ? "model" : "user"
+      json.object do
+        json.field "role", role
+        json.field "parts" do
+          json.array do
+            if c = msg.content
+              unless c.empty?
+                json.object { json.field "text", c }
+              end
+            end
+            msg.tool_calls.each do |tc|
+              json.object do
+                json.field "functionCall" do
+                  json.object do
+                    json.field "name", tc.name
+                    json.field "args" do
+                      raw_args = tc.arguments_json.strip
+                      json.raw(raw_args.empty? ? "{}" : raw_args)
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+
+    private def write_gemini_function_response(json : JSON::Builder, fn_name : String, content : String) : Nil
+      json.object do
+        json.field "functionResponse" do
+          json.object do
+            json.field "name", fn_name
+            json.field "response" do
+              parsed_obj = begin
+                node = JSON.parse(content)
+                node.as_h? ? node : nil
+              rescue
+                nil
+              end
+              if parsed_obj
+                parsed_obj.to_json(json)
+              else
+                json.object { json.field "result", content }
+              end
+            end
+          end
+        end
+      end
+    end
+
+    private def parse_gemini_completion(raw_body : String) : CompletionResult
+      parsed = JSON.parse(raw_body)
+      candidate = parsed["candidates"]?.try(&.as_a?.try(&.first?))
+      raise Error.new("Gemini returned no candidates.") unless candidate
+
+      parts = candidate["content"]?.try(&.["parts"]?.try(&.as_a?)) || [] of JSON::Any
+      text_parts = [] of String
+      calls = [] of ToolCall
+
+      parts.each_with_index do |part, idx|
+        if txt = part["text"]?.try(&.as_s?)
+          text_parts << txt
+        elsif fc = part["functionCall"]?
+          name = fc["name"]?.try(&.as_s?) || ""
+          next if name.empty?
+          args = fc["args"]?
+          args_json = args ? args.to_json : "{}"
+          call_id = fc["id"]?.try(&.as_s?) || "gemini_call_#{idx + 1}"
+          calls << ToolCall.new(call_id, name, args_json)
+        end
+      end
+
+      finish = candidate["finishReason"]?.try(&.as_s?) || "STOP"
+      usage = parsed["usageMetadata"]?
+      in_tok = usage.try(&.["promptTokenCount"]?.try(&.as_i?)) || 0
+      out_tok = usage.try(&.["candidatesTokenCount"]?.try(&.as_i?)) || 0
+
+      CompletionResult.new(text_parts.join, calls, finish, in_tok, out_tok)
+    rescue ex : JSON::ParseException
+      raise Error.new("Invalid JSON from Gemini provider: #{ex.message}")
+    end
+
+    private def build_responses_request_body(
+      messages : Array(Message),
+      tools : Array(ToolSpec),
+      temperature : Float64,
+      max_tokens : Int32,
+    ) : String
+      system_parts = [] of String
+      non_system = [] of Message
+
+      messages.each do |msg|
+        if msg.role == "system"
+          if c = msg.content
+            system_parts << c unless c.empty?
+          end
+        else
+          non_system << msg
+        end
+      end
+
+      JSON.build do |json|
+        json.object do
+          json.field "model", @config.model.strip
+          json.field "temperature", temperature
+          json.field "max_output_tokens", max_tokens
+          unless system_parts.empty?
+            json.field "instructions", system_parts.join("\n\n")
+          end
+
+          json.field "input" do
+            json.array do
+              non_system.each do |msg|
+                case msg.role
+                when "tool"
+                  json.object do
+                    json.field "type", "function_call_output"
+                    json.field "call_id", msg.tool_call_id || ""
+                    json.field "output", msg.content || ""
+                  end
+                when "assistant"
+                  if c = msg.content
+                    unless c.empty?
+                      json.object do
+                        json.field "role", "assistant"
+                        json.field "content", c
+                      end
+                    end
+                  end
+                  msg.tool_calls.each do |tc|
+                    json.object do
+                      json.field "type", "function_call"
+                      json.field "call_id", tc.id
+                      json.field "name", tc.name
+                      json.field "arguments", tc.arguments_json
+                    end
+                  end
+                else
+                  json.object do
+                    json.field "role", msg.role
+                    json.field "content", msg.content || ""
+                  end
+                end
+              end
+            end
+          end
+
+          unless tools.empty?
+            json.field "tools" do
+              json.array do
+                tools.each do |t|
+                  json.object do
+                    json.field "type", "function"
+                    json.field "name", t.name
+                    json.field "description", t.description
+                    json.field "parameters" do
+                      json.raw t.parameters_json
+                    end
+                  end
+                end
+              end
+            end
+            json.field "tool_choice", "auto"
+          end
+        end
+      end
+    end
+
+    private def parse_responses_completion(raw_body : String) : CompletionResult
+      parsed = JSON.parse(raw_body)
+      output = parsed["output"]?.try(&.as_a?)
+      raise Error.new("OpenAI Responses API payload missing output array.") unless output
+
+      text_parts = [] of String
+      calls = [] of ToolCall
+
+      output.each_with_index do |item, idx|
+        item_type = item["type"]?.try(&.as_s?)
+        case item_type
+        when "message"
+          if content_arr = item["content"]?.try(&.as_a?)
+            content_arr.each do |part|
+              part_type = part["type"]?.try(&.as_s?)
+              if (part_type == "output_text" || part_type == "text") && (txt = part["text"]?.try(&.as_s?))
+                text_parts << txt
+              end
+            end
+          end
+        when "function_call"
+          name = item["name"]?.try(&.as_s?) || ""
+          next if name.empty?
+          call_id = item["call_id"]?.try(&.as_s?) || item["id"]?.try(&.as_s?) || "call_#{idx + 1}"
+          args = if a_str = item["arguments"]?.try(&.as_s?)
+                   a_str
+                 elsif a_obj = item["arguments"]?
+                   a_obj.to_json
+                 else
+                   "{}"
+                 end
+          calls << ToolCall.new(call_id, name, args)
+        end
+      end
+
+      content = if text_parts.empty?
+                  parsed["output_text"]?.try(&.as_s?) || ""
+                else
+                  text_parts.join
+                end
+      status = parsed["status"]?.try(&.as_s?) || "completed"
+      usage = parsed["usage"]?
+      in_tok = usage.try(&.["input_tokens"]?.try(&.as_i?)) || 0
+      out_tok = usage.try(&.["output_tokens"]?.try(&.as_i?)) || 0
+
+      CompletionResult.new(content, calls, status, in_tok, out_tok)
+    rescue ex : JSON::ParseException
+      raise Error.new("Invalid JSON from OpenAI Responses API: #{ex.message}")
     end
 
     private def extract_error_message(body : String) : String

@@ -1,8 +1,12 @@
 # llm_client
 
-Minimal OpenAI-compatible and Anthropic Messages API HTTP client for Crystal with typed tool definitions via [llm-tool](https://github.com/Qard/llm-tool), native tool/function calling, and inline `<tool_call>` XML/JSON fallback parsing (for Qwen3-Coder / Hermes / local gateways).
+Minimal multi-provider LLM HTTP client for Crystal with typed tool definitions via [llm-tool](https://github.com/Qard/llm-tool), native tool/function calling, and inline `<tool_call>` XML/JSON fallback parsing (for Qwen3-Coder / Hermes / local gateways).
 
-Works with OpenAI, Anthropic, OpenRouter, Ollama (`/v1`), LM Studio, vLLM, and any other OpenAI- or Anthropic-compatible endpoint.
+Supports:
+- **OpenAI Chat Completions** (`/v1/chat/completions` — OpenAI, OpenRouter, Ollama, LM Studio, vLLM, Groq, etc.)
+- **OpenAI Responses API** (`/v1/responses`)
+- **Anthropic Messages API** (`/v1/messages`)
+- **Google Gemini** (`:generateContent`)
 
 ## Usage
 
@@ -37,12 +41,15 @@ res.tool_calls.each do |call|
 end
 ```
 
-### Anthropic Messages API
+### Provider Shortcuts
 
 ```crystal
-client = LlmClient::Client.anthropic(
-  model: "claude-sonnet-4-5",
-  api_key: ENV["ANTHROPIC_API_KEY"]
-)
-# Or pass base_url: "https://api.anthropic.com/v1" (auto-detected) or api_format: LlmClient::ApiFormat::Anthropic
+# Anthropic Messages API
+anthropic = LlmClient::Client.anthropic(model: "claude-sonnet-4-5", api_key: ENV["ANTHROPIC_API_KEY"])
+
+# Google Gemini native generateContent API
+gemini = LlmClient::Client.gemini(model: "gemini-2.5-flash", api_key: ENV["GEMINI_API_KEY"])
+
+# OpenAI Responses API (/v1/responses)
+responses = LlmClient::Client.openai_responses(model: "gpt-5.1", api_key: ENV["OPENAI_API_KEY"])
 ```

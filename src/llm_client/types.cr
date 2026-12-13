@@ -30,6 +30,7 @@ module LlmClient
     getter role : String # "system" | "user" | "assistant" | "tool"
     getter content : String?
     getter tool_call_id : String?
+    getter tool_name : String?
     getter tool_calls : Array(ToolCall)
 
     def initialize(
@@ -37,6 +38,7 @@ module LlmClient
       @content : String? = nil,
       @tool_call_id : String? = nil,
       @tool_calls : Array(ToolCall) = [] of ToolCall,
+      @tool_name : String? = nil,
     )
     end
   end

@@ -239,6 +239,194 @@ describe LlmClient::Client do
       server.close
     end
   end
+
+  it "auto-detects Google Gemini format and completes multi-turn generateContent tool calling" do
+    auto_gemini = LlmClient::Config.new(base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash", api_key: "sk-gem")
+    auto_gemini.resolved_api_format.should eq(LlmClient::ApiFormat::Gemini)
+
+    auto_gemini_openai = LlmClient::Config.new(base_url: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-2.5-flash", api_key: "sk-gem")
+    auto_gemini_openai.resolved_api_format.should eq(LlmClient::ApiFormat::OpenAI)
+
+    registry = LLM::ToolRegistry.new
+    registry.register(MultiplyTool)
+
+    requests = [] of JSON::Any
+    seen_goog_key = ""
+
+    server = HTTP::Server.new do |ctx|
+      ctx.response.content_type = "application/json"
+      case ctx.request.path
+      when "/v1beta/models/gemini-2.5-flash:generateContent"
+        seen_goog_key = ctx.request.headers["x-goog-api-key"]? || ""
+        req = JSON.parse(ctx.request.body.try(&.gets_to_end) || "{}")
+        requests << req
+
+        if requests.size == 1
+          ctx.response.print({
+            "candidates" => [
+              {
+                "finishReason" => "STOP",
+                "content"      => {
+                  "role"  => "model",
+                  "parts" => [
+                    {"functionCall" => {"name" => "multiply", "args" => {"a" => 6, "b" => 7}}},
+                  ],
+                },
+              },
+            ],
+            "usageMetadata" => {"promptTokenCount" => 18, "candidatesTokenCount" => 7},
+          }.to_json)
+        else
+          ctx.response.print({
+            "candidates" => [
+              {
+                "finishReason" => "STOP",
+                "content"      => {
+                  "role"  => "model",
+                  "parts" => [{"text" => "The answer is 42."}],
+                },
+              },
+            ],
+            "usageMetadata" => {"promptTokenCount" => 30, "candidatesTokenCount" => 6},
+          }.to_json)
+        end
+      else
+        ctx.response.status_code = 404
+      end
+    end
+
+    addr = server.bind_tcp("127.0.0.1", 0)
+    spawn { server.listen }
+
+    begin
+      client = LlmClient::Client.gemini(
+        model: "gemini-2.5-flash",
+        api_key: "goog-test-key",
+        base_url: "http://127.0.0.1:#{addr.port}/v1beta"
+      )
+
+      messages = [
+        LlmClient::Message.new("system", "Be brief."),
+        LlmClient::Message.new("user", "Multiply 6 and 7."),
+      ]
+
+      turn1 = client.chat(messages, tools: registry)
+      seen_goog_key.should eq("goog-test-key")
+      turn1.tool_calls.size.should eq(1)
+      turn1.tool_calls.first.name.should eq("multiply")
+      turn1.prompt_tokens.should eq(18)
+      turn1.completion_tokens.should eq(7)
+
+      requests[0]["systemInstruction"]["parts"][0]["text"].as_s.should eq("Be brief.")
+      requests[0]["tools"][0]["functionDeclarations"][0]["name"].as_s.should eq("multiply")
+
+      messages << LlmClient::Message.new("assistant", turn1.content, tool_calls: turn1.tool_calls)
+      messages << client.execute_tool_call(turn1.tool_calls.first, registry)
+
+      turn2 = client.chat(messages, tools: registry)
+      turn2.content.should eq("The answer is 42.")
+
+      req2_contents = requests[1]["contents"].as_a
+      req2_contents[1]["role"].as_s.should eq("model")
+      req2_contents[1]["parts"][0]["functionCall"]["name"].as_s.should eq("multiply")
+      req2_contents[2]["role"].as_s.should eq("user")
+      req2_contents[2]["parts"][0]["functionResponse"]["name"].as_s.should eq("multiply")
+      req2_contents[2]["parts"][0]["functionResponse"]["response"]["result"].as_s.should eq("42")
+    ensure
+      server.close
+    end
+  end
+
+  it "supports OpenAI Responses API (/v1/responses) with multi-turn function_call items" do
+    auto_resp = LlmClient::Config.new(base_url: "https://api.openai.com/v1/responses", model: "gpt-5.1", api_key: "sk-oai")
+    auto_resp.resolved_api_format.should eq(LlmClient::ApiFormat::OpenAIResponses)
+
+    registry = LLM::ToolRegistry.new
+    registry.register(MultiplyTool)
+
+    requests = [] of JSON::Any
+
+    server = HTTP::Server.new do |ctx|
+      ctx.response.content_type = "application/json"
+      case ctx.request.path
+      when "/v1/responses"
+        req = JSON.parse(ctx.request.body.try(&.gets_to_end) || "{}")
+        requests << req
+
+        if requests.size == 1
+          ctx.response.print({
+            "id"     => "resp_1",
+            "status" => "completed",
+            "output" => [
+              {
+                "type"      => "function_call",
+                "call_id"   => "fc_1",
+                "name"      => "multiply",
+                "arguments" => %({"a":6,"b":7}),
+              },
+            ],
+            "usage" => {"input_tokens" => 15, "output_tokens" => 9},
+          }.to_json)
+        else
+          ctx.response.print({
+            "id"     => "resp_2",
+            "status" => "completed",
+            "output" => [
+              {
+                "type"    => "message",
+                "role"    => "assistant",
+                "content" => [{"type" => "output_text", "text" => "Result is 42."}],
+              },
+            ],
+            "usage" => {"input_tokens" => 28, "output_tokens" => 5},
+          }.to_json)
+        end
+      else
+        ctx.response.status_code = 404
+      end
+    end
+
+    addr = server.bind_tcp("127.0.0.1", 0)
+    spawn { server.listen }
+
+    begin
+      client = LlmClient::Client.openai_responses(
+        model: "gpt-5.1",
+        api_key: "sk-test",
+        base_url: "http://127.0.0.1:#{addr.port}/v1"
+      )
+
+      messages = [
+        LlmClient::Message.new("system", "Use tools."),
+        LlmClient::Message.new("user", "6 * 7?"),
+      ]
+
+      turn1 = client.chat(messages, tools: registry)
+      turn1.tool_calls.size.should eq(1)
+      turn1.tool_calls.first.id.should eq("fc_1")
+      turn1.prompt_tokens.should eq(15)
+      turn1.completion_tokens.should eq(9)
+
+      requests[0]["instructions"].as_s.should eq("Use tools.")
+      requests[0]["tools"][0]["type"].as_s.should eq("function")
+      requests[0]["tools"][0]["name"].as_s.should eq("multiply")
+
+      messages << LlmClient::Message.new("assistant", turn1.content, tool_calls: turn1.tool_calls)
+      messages << client.execute_tool_call(turn1.tool_calls.first, registry)
+
+      turn2 = client.chat(messages, tools: registry)
+      turn2.content.should eq("Result is 42.")
+
+      req2_input = requests[1]["input"].as_a
+      req2_input[1]["type"].as_s.should eq("function_call")
+      req2_input[1]["call_id"].as_s.should eq("fc_1")
+      req2_input[2]["type"].as_s.should eq("function_call_output")
+      req2_input[2]["call_id"].as_s.should eq("fc_1")
+      req2_input[2]["output"].as_s.should eq("42")
+    ensure
+      server.close
+    end
+  end
 end
 
 class MultiplyTool

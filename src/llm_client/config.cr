@@ -4,15 +4,22 @@ require "./version"
 module LlmClient
   # Wire protocol format for the target LLM endpoint.
   enum ApiFormat
-    # Automatically selects `Anthropic` when `base_url` points to `anthropic.com`
-    # or ends with `/messages`; otherwise uses `OpenAI`.
+    # Automatically selects `Anthropic` (`anthropic.com` / `/messages`),
+    # `Gemini` (`generativelanguage.googleapis.com` non-OpenAI / `:generateContent`),
+    # `OpenAIResponses` (`/responses`), or `OpenAI` (`/chat/completions`).
     Auto
 
     # OpenAI-compatible `/chat/completions` format (OpenAI, OpenRouter, Ollama, LM Studio, vLLM, etc.).
     OpenAI
 
+    # OpenAI Responses API (`/responses`) format.
+    OpenAIResponses
+
     # Anthropic Messages API (`/messages`) format.
     Anthropic
+
+    # Google Gemini native `generateContent` REST API format.
+    Gemini
   end
 
   # Connection & request configuration for an OpenAI-compatible or Anthropic Messages API endpoint.
@@ -40,13 +47,17 @@ module LlmClient
     )
     end
 
-    # Resolves `ApiFormat::Auto` to either `ApiFormat::Anthropic` or `ApiFormat::OpenAI`.
+    # Resolves `ApiFormat::Auto` to a concrete `ApiFormat`.
     def resolved_api_format : ApiFormat
       return @api_format unless @api_format.auto?
 
       url = @base_url.strip.downcase.rstrip('/')
       if url.includes?("anthropic.com") || url.ends_with?("/messages")
         ApiFormat::Anthropic
+      elsif (url.includes?("generativelanguage.googleapis.com") && !url.includes?("/openai")) || url.ends_with?(":generatecontent")
+        ApiFormat::Gemini
+      elsif url.ends_with?("/responses")
+        ApiFormat::OpenAIResponses
       else
         ApiFormat::OpenAI
       end
@@ -54,6 +65,14 @@ module LlmClient
 
     def anthropic? : Bool
       resolved_api_format.anthropic?
+    end
+
+    def gemini? : Bool
+      resolved_api_format.gemini?
+    end
+
+    def openai_responses? : Bool
+      resolved_api_format.open_ai_responses?
     end
 
     # Local LLM servers (Ollama, LM Studio, vLLM, local proxies) do not require an API key.
