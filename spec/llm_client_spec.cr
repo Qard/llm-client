@@ -431,6 +431,64 @@ describe LlmClient::Client do
       server.close
     end
   end
+
+  it "lists models across OpenAI, Anthropic, and Google Gemini endpoints" do
+    server = HTTP::Server.new do |ctx|
+      ctx.response.content_type = "application/json"
+      case ctx.request.path
+      when "/openai/v1/models"
+        ctx.response.print({
+          "data" => [
+            {"id" => "gpt-4.1-mini", "owned_by" => "openai"},
+            {"id" => "gpt-5.1", "owned_by" => "openai"},
+          ],
+        }.to_json)
+      when "/anthropic/v1/models"
+        ctx.response.print({
+          "data" => [
+            {"id" => "claude-sonnet-4-5", "display_name" => "Claude Sonnet 4.5", "type" => "model"},
+          ],
+        }.to_json)
+      when "/gemini/v1beta/models"
+        ctx.response.print({
+          "models" => [
+            {
+              "name"             => "models/gemini-2.5-flash",
+              "displayName"      => "Gemini 2.5 Flash",
+              "description"      => "Fast multimodal model",
+              "inputTokenLimit"  => 1048576,
+              "outputTokenLimit" => 65536,
+            },
+          ],
+        }.to_json)
+      else
+        ctx.response.status_code = 404
+      end
+    end
+
+    addr = server.bind_tcp("127.0.0.1", 0)
+    spawn { server.listen }
+
+    begin
+      oai_models = LlmClient::Client.openai(api_key: "sk-test", base_url: "http://127.0.0.1:#{addr.port}/openai/v1").list_models
+      oai_models.map(&.id).should eq(["gpt-4.1-mini", "gpt-5.1"])
+      oai_models.first.owned_by.should eq("openai")
+
+      ant_models = LlmClient::Client.anthropic(api_key: "sk-ant", base_url: "http://127.0.0.1:#{addr.port}/anthropic/v1").list_models
+      ant_models.size.should eq(1)
+      ant_models.first.id.should eq("claude-sonnet-4-5")
+      ant_models.first.display_name.should eq("Claude Sonnet 4.5")
+
+      gem_models = LlmClient::Client.gemini(api_key: "sk-gem", base_url: "http://127.0.0.1:#{addr.port}/gemini/v1beta").list_models
+      gem_models.size.should eq(1)
+      gem_models.first.id.should eq("gemini-2.5-flash")
+      gem_models.first.display_name.should eq("Gemini 2.5 Flash")
+      gem_models.first.input_token_limit.should eq(1048576)
+      gem_models.first.output_token_limit.should eq(65536)
+    ensure
+      server.close
+    end
+  end
 end
 
 class MultiplyTool

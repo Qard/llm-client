@@ -101,6 +101,31 @@ module LlmClient
       )
     end
 
+    # Lists available models from the provider's `/models` endpoint
+    # (works across OpenAI, OpenAI Responses, Anthropic, and Google Gemini).
+    def list_models : Array(ModelInfo)
+      raise Error.new("Base URL is required.") if @config.base_url.strip.empty?
+      raise Error.new("API key required for non-local endpoint.") unless @config.local_endpoint? || !@config.api_key.strip.empty?
+
+      uri = URI.parse(models_endpoint_url)
+      client = build_http_client(uri)
+
+      begin
+        res = client.get(uri.request_target, headers: auth_headers)
+        unless res.status_code >= 200 && res.status_code < 300
+          detail = extract_error_message(res.body)
+          raise Error.new("LLM HTTP #{res.status_code}: #{detail}")
+        end
+        parse_models_response(res.body)
+      rescue ex : Error
+        raise ex
+      rescue ex
+        raise Error.new("Failed to list models: #{ex.message}")
+      ensure
+        client.close
+      end
+    end
+
     # Quick connectivity check against `{base_url}/models` (falls back to a tiny
     # completion ping if `/models` isn't implemented by a custom proxy).
     def test_connection : Tuple(Bool, String)
@@ -273,6 +298,52 @@ module LlmClient
         .gsub(/<tool_call>.*?<\/tool_call>/m, "")
         .gsub(/<think>.*?<\/think>/m, "")
         .strip
+    end
+
+    private def models_endpoint_url : String
+      base = @config.base_url.strip.rstrip('/')
+      %w(/chat/completions /responses /messages).each do |suffix|
+        if base.ends_with?(suffix)
+          base = base[0, base.size - suffix.size]
+          break
+        end
+      end
+      base.ends_with?("/models") ? base : "#{base}/models"
+    end
+
+    private def parse_models_response(raw_body : String) : Array(ModelInfo)
+      parsed = JSON.parse(raw_body)
+      models = [] of ModelInfo
+
+      if data = parsed["data"]?.try(&.as_a?)
+        data.each do |entry|
+          id = entry["id"]?.try(&.as_s?) || ""
+          next if id.empty?
+          models << ModelInfo.new(
+            id: id,
+            display_name: entry["display_name"]?.try(&.as_s?),
+            owned_by: entry["owned_by"]?.try(&.as_s?),
+            description: entry["description"]?.try(&.as_s?)
+          )
+        end
+      elsif list = parsed["models"]?.try(&.as_a?)
+        list.each do |entry|
+          raw_name = entry["name"]?.try(&.as_s?) || entry["id"]?.try(&.as_s?) || ""
+          id = raw_name.lchop("models/")
+          next if id.empty?
+          models << ModelInfo.new(
+            id: id,
+            display_name: entry["displayName"]?.try(&.as_s?),
+            description: entry["description"]?.try(&.as_s?),
+            input_token_limit: entry["inputTokenLimit"]?.try(&.as_i?),
+            output_token_limit: entry["outputTokenLimit"]?.try(&.as_i?)
+          )
+        end
+      end
+
+      models
+    rescue ex : JSON::ParseException
+      raise Error.new("Invalid JSON from models endpoint: #{ex.message}")
     end
 
     private def endpoint_url(suffix : String) : String

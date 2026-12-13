@@ -55,4 +55,8 @@ anthropic = LlmClient::Client.anthropic(model: "claude-sonnet-4-5", api_key: ENV
 
 # Google Gemini native generateContent API
 gemini = LlmClient::Client.gemini(model: "gemini-2.5-flash", api_key: ENV["GEMINI_API_KEY"])
+
+# List available models on any provider
+models = openai.list_models
+models.each { |m| puts "#{m.id} (#{m.display_name || m.owned_by})" }
 ```

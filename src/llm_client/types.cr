@@ -59,4 +59,24 @@ module LlmClient
     )
     end
   end
+
+  # Metadata for a model returned by `Client#list_models`.
+  struct ModelInfo
+    getter id : String
+    getter display_name : String?
+    getter owned_by : String?
+    getter description : String?
+    getter input_token_limit : Int32?
+    getter output_token_limit : Int32?
+
+    def initialize(
+      @id : String,
+      @display_name : String? = nil,
+      @owned_by : String? = nil,
+      @description : String? = nil,
+      @input_token_limit : Int32? = nil,
+      @output_token_limit : Int32? = nil,
+    )
+    end
+  end
 end
