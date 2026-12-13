@@ -23,6 +23,7 @@ module LlmClient
       user_agent : String = "llm_client.cr/#{LlmClient::VERSION}",
       api_format : ApiFormat = ApiFormat::Auto,
       anthropic_version : String = Config::DEFAULT_ANTHROPIC_VERSION,
+      reasoning_effort : String? = nil,
     )
       @config = Config.new(
         base_url: base_url,
@@ -31,8 +32,26 @@ module LlmClient
         timeout_seconds: timeout_seconds,
         user_agent: user_agent,
         api_format: api_format,
-        anthropic_version: anthropic_version
+        anthropic_version: anthropic_version,
+        reasoning_effort: reasoning_effort
       )
+    end
+
+    # Returns standard reasoning level dropdown choices for `format`.
+    def self.reasoning_levels(format : ApiFormat) : Array(String)
+      case format
+      when .anthropic?
+        ["none", "low", "medium", "high", "max"]
+      when .gemini?
+        ["none", "minimal", "low", "medium", "high"]
+      else
+        ["none", "minimal", "low", "medium", "high", "xhigh"]
+      end
+    end
+
+    # Returns standard reasoning level dropdown choices for this client's resolved API format.
+    def reasoning_levels : Array(String)
+      Client.reasoning_levels(@config.resolved_api_format)
     end
 
     # Convenience constructor for OpenAI Chat Completions (`/v1/chat/completions`).
@@ -163,9 +182,10 @@ module LlmClient
       tools : LLM::ToolRegistry,
       temperature : Float64 = 0.2,
       max_tokens : Int32 = 1600,
+      reasoning_effort : String? = @config.reasoning_effort,
     ) : CompletionResult
       specs = tools.tools.map { |tool| ToolSpec.from_tool(tool) }
-      chat(messages, tools: specs, temperature: temperature, max_tokens: max_tokens)
+      chat(messages, tools: specs, temperature: temperature, max_tokens: max_tokens, reasoning_effort: reasoning_effort)
     end
 
     # Sends a `/chat/completions` request using an array of `LLM::Tool` instances.
@@ -174,9 +194,10 @@ module LlmClient
       tools : Array(LLM::Tool),
       temperature : Float64 = 0.2,
       max_tokens : Int32 = 1600,
+      reasoning_effort : String? = @config.reasoning_effort,
     ) : CompletionResult
       specs = tools.map { |tool| ToolSpec.from_tool(tool) }
-      chat(messages, tools: specs, temperature: temperature, max_tokens: max_tokens)
+      chat(messages, tools: specs, temperature: temperature, max_tokens: max_tokens, reasoning_effort: reasoning_effort)
     end
 
     # Executes a `ToolCall` against `registry` and wraps the result as a `role: "tool"` `Message`.
@@ -192,19 +213,21 @@ module LlmClient
       tools : Array(ToolSpec) = [] of ToolSpec,
       temperature : Float64 = 0.2,
       max_tokens : Int32 = 1600,
+      reasoning_effort : String? = @config.reasoning_effort,
     ) : CompletionResult
       raise Error.new("LLM provider not configured (check Base URL, Model, and API Key).") unless @config.ready?
 
+      effort = normalized_effort(reasoning_effort)
       format = @config.resolved_api_format
       body, url = case format
                   when .anthropic?
-                    {build_anthropic_request_body(messages, tools, temperature, max_tokens), endpoint_url("/messages")}
+                    {build_anthropic_request_body(messages, tools, temperature, max_tokens, effort), endpoint_url("/messages")}
                   when .gemini?
-                    {build_gemini_request_body(messages, tools, temperature, max_tokens), gemini_endpoint_url}
+                    {build_gemini_request_body(messages, tools, temperature, max_tokens, effort), gemini_endpoint_url}
                   when .open_ai_responses?
-                    {build_responses_request_body(messages, tools, temperature, max_tokens), endpoint_url("/responses")}
+                    {build_responses_request_body(messages, tools, temperature, max_tokens, effort), endpoint_url("/responses")}
                   else
-                    {build_request_body(messages, tools, temperature, max_tokens), endpoint_url("/chat/completions")}
+                    {build_request_body(messages, tools, temperature, max_tokens, effort), endpoint_url("/chat/completions")}
                   end
 
       uri = URI.parse(url)
@@ -388,17 +411,27 @@ module LlmClient
       h
     end
 
+    private def normalized_effort(effort : String?) : String?
+      return nil unless effort
+      val = effort.strip.downcase
+      val.empty? ? nil : val
+    end
+
     private def build_request_body(
       messages : Array(Message),
       tools : Array(ToolSpec),
       temperature : Float64,
       max_tokens : Int32,
+      reasoning_effort : String? = nil,
     ) : String
       JSON.build do |json|
         json.object do
           json.field "model", @config.model.strip
           json.field "temperature", temperature
           json.field "max_tokens", max_tokens
+          if effort = reasoning_effort
+            json.field "reasoning_effort", effort
+          end
           json.field "messages" do
             json.array do
               messages.each do |msg|
@@ -513,6 +546,7 @@ module LlmClient
       tools : Array(ToolSpec),
       temperature : Float64,
       max_tokens : Int32,
+      reasoning_effort : String? = nil,
     ) : String
       system_parts = [] of String
       non_system = [] of Message
@@ -531,6 +565,17 @@ module LlmClient
           json.field "model", @config.model.strip
           json.field "max_tokens", max_tokens
           json.field "temperature", temperature
+          if effort = reasoning_effort
+            if effort == "none" || effort == "off" || effort == "disabled"
+              json.field "thinking" do
+                json.object { json.field "type", "disabled" }
+              end
+            else
+              json.field "output_config" do
+                json.object { json.field "effort", effort }
+              end
+            end
+          end
           unless system_parts.empty?
             json.field "system", system_parts.join("\n\n")
           end
@@ -662,6 +707,7 @@ module LlmClient
       tools : Array(ToolSpec),
       temperature : Float64,
       max_tokens : Int32,
+      reasoning_effort : String? = nil,
     ) : String
       system_parts = [] of String
       non_system = [] of Message
@@ -724,6 +770,17 @@ module LlmClient
             json.object do
               json.field "temperature", temperature
               json.field "maxOutputTokens", max_tokens
+              if effort = reasoning_effort
+                json.field "thinkingConfig" do
+                  json.object do
+                    if effort == "none" || effort == "off" || effort == "disabled"
+                      json.field "thinkingBudget", 0
+                    else
+                      json.field "thinkingLevel", effort
+                    end
+                  end
+                end
+              end
             end
           end
 
@@ -841,6 +898,7 @@ module LlmClient
       tools : Array(ToolSpec),
       temperature : Float64,
       max_tokens : Int32,
+      reasoning_effort : String? = nil,
     ) : String
       system_parts = [] of String
       non_system = [] of Message
@@ -860,6 +918,11 @@ module LlmClient
           json.field "model", @config.model.strip
           json.field "temperature", temperature
           json.field "max_output_tokens", max_tokens
+          if effort = reasoning_effort
+            json.field "reasoning" do
+              json.object { json.field "effort", effort }
+            end
+          end
           unless system_parts.empty?
             json.field "instructions", system_parts.join("\n\n")
           end

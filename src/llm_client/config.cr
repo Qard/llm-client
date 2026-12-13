@@ -35,6 +35,7 @@ module LlmClient
     property user_agent : String = "llm_client.cr/#{LlmClient::VERSION}"
     property api_format : ApiFormat = ApiFormat::Auto
     property anthropic_version : String = DEFAULT_ANTHROPIC_VERSION
+    property reasoning_effort : String? = nil
 
     def initialize(
       @base_url : String = "https://api.openai.com/v1",
@@ -44,6 +45,7 @@ module LlmClient
       @user_agent : String = "llm_client.cr/#{LlmClient::VERSION}",
       @api_format : ApiFormat = ApiFormat::Auto,
       @anthropic_version : String = DEFAULT_ANTHROPIC_VERSION,
+      @reasoning_effort : String? = nil,
     )
     end
 

@@ -489,6 +489,46 @@ describe LlmClient::Client do
       server.close
     end
   end
+
+  it "passes reasoning_effort strings cleanly across all four API formats" do
+    captured = {} of String => JSON::Any
+
+    server = HTTP::Server.new do |ctx|
+      ctx.response.content_type = "application/json"
+      body = JSON.parse(ctx.request.body.try(&.gets_to_end) || "{}")
+      captured[ctx.request.path] = body
+      case ctx.request.path
+      when "/oai/chat/completions"
+        ctx.response.print %({"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]})
+      when "/resp/responses"
+        ctx.response.print %({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}]})
+      when "/ant/messages"
+        ctx.response.print %({"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]})
+      when "/gem/models/gemini-3-flash:generateContent"
+        ctx.response.print %({"candidates":[{"finishReason":"STOP","content":{"role":"model","parts":[{"text":"ok"}]}}]})
+      else
+        ctx.response.status_code = 404
+      end
+    end
+
+    addr = server.bind_tcp("127.0.0.1", 0)
+    spawn { server.listen }
+    msgs = [LlmClient::Message.new("user", "hi")]
+
+    begin
+      LlmClient::Client.openai(api_key: "k", base_url: "http://127.0.0.1:#{addr.port}/oai").chat(msgs, reasoning_effort: "high")
+      LlmClient::Client.openai_responses(api_key: "k", base_url: "http://127.0.0.1:#{addr.port}/resp").chat(msgs, reasoning_effort: "medium")
+      LlmClient::Client.anthropic(api_key: "k", base_url: "http://127.0.0.1:#{addr.port}/ant").chat(msgs, reasoning_effort: "max")
+      LlmClient::Client.gemini(model: "gemini-3-flash", api_key: "k", base_url: "http://127.0.0.1:#{addr.port}/gem").chat(msgs, reasoning_effort: "low")
+
+      captured["/oai/chat/completions"]["reasoning_effort"].as_s.should eq("high")
+      captured["/resp/responses"]["reasoning"]["effort"].as_s.should eq("medium")
+      captured["/ant/messages"]["output_config"]["effort"].as_s.should eq("max")
+      captured["/gem/models/gemini-3-flash:generateContent"]["generationConfig"]["thinkingConfig"]["thinkingLevel"].as_s.should eq("low")
+    ensure
+      server.close
+    end
+  end
 end
 
 class MultiplyTool
