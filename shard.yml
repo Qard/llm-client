@@ -1,0 +1,18 @@
+name: llm_client
+version: 0.1.0
+
+authors:
+  - Stephen Belanger <admin@stephenbelanger.com>
+
+description: |
+  Minimal OpenAI-compatible Chat Completions HTTP client for Crystal with
+  typed tool definitions (via llm-tool), native function/tool calling, and
+  inline <tool_call> XML/JSON fallback parsing.
+
+crystal: ">= 1.15.0"
+
+dependencies:
+  llm-tool:
+    github: Qard/llm-tool
+
+license: MIT

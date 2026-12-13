@@ -1,0 +1,6 @@
+version: 2.0
+shards:
+  llm-tool:
+    git: https://github.com/qard/llm-tool.git
+    version: 0.1.0+git.commit.e67d5c9dd8ef9411dc3ec03cd73b8966e446481d
+
