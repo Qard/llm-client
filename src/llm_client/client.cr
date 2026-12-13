@@ -35,6 +35,22 @@ module LlmClient
       )
     end
 
+    # Convenience constructor for OpenAI Chat Completions (`/v1/chat/completions`).
+    def self.openai(
+      model : String = "gpt-4.1-mini",
+      api_key : String = ENV["OPENAI_API_KEY"]? || "",
+      base_url : String = "https://api.openai.com/v1",
+      timeout_seconds : Int32 = 90,
+    ) : self
+      new(
+        base_url: base_url,
+        model: model,
+        api_key: api_key,
+        timeout_seconds: timeout_seconds,
+        api_format: ApiFormat::OpenAI
+      )
+    end
+
     # Convenience constructor for Anthropic's Messages API.
     def self.anthropic(
       model : String = "claude-sonnet-4-5",

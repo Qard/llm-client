@@ -12,6 +12,10 @@ describe LlmClient::Client do
 
     remote_with_key = LlmClient::Config.new(base_url: "https://api.openai.com/v1", model: "gpt-4.1-mini", api_key: "sk-test")
     remote_with_key.ready?.should be_true
+
+    oai = LlmClient::Client.openai(api_key: "sk-test")
+    oai.config.resolved_api_format.should eq(LlmClient::ApiFormat::OpenAI)
+    oai.config.base_url.should eq("https://api.openai.com/v1")
   end
 
   it "completes /models test_connection and /chat/completions with native tool_calls" do

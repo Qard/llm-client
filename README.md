@@ -44,12 +44,15 @@ end
 ### Provider Shortcuts
 
 ```crystal
+# OpenAI Chat Completions (/v1/chat/completions)
+openai = LlmClient::Client.openai(model: "gpt-4.1-mini", api_key: ENV["OPENAI_API_KEY"])
+
+# OpenAI Responses API (/v1/responses)
+responses = LlmClient::Client.openai_responses(model: "gpt-5.1", api_key: ENV["OPENAI_API_KEY"])
+
 # Anthropic Messages API
 anthropic = LlmClient::Client.anthropic(model: "claude-sonnet-4-5", api_key: ENV["ANTHROPIC_API_KEY"])
 
 # Google Gemini native generateContent API
 gemini = LlmClient::Client.gemini(model: "gemini-2.5-flash", api_key: ENV["GEMINI_API_KEY"])
-
-# OpenAI Responses API (/v1/responses)
-responses = LlmClient::Client.openai_responses(model: "gpt-5.1", api_key: ENV["OPENAI_API_KEY"])
 ```
