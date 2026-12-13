@@ -21,13 +21,35 @@ module LlmClient
       api_key : String = "",
       timeout_seconds : Int32 = 90,
       user_agent : String = "llm_client.cr/#{LlmClient::VERSION}",
+      api_format : ApiFormat = ApiFormat::Auto,
+      anthropic_version : String = Config::DEFAULT_ANTHROPIC_VERSION,
     )
       @config = Config.new(
         base_url: base_url,
         model: model,
         api_key: api_key,
         timeout_seconds: timeout_seconds,
-        user_agent: user_agent
+        user_agent: user_agent,
+        api_format: api_format,
+        anthropic_version: anthropic_version
+      )
+    end
+
+    # Convenience constructor for Anthropic's Messages API.
+    def self.anthropic(
+      model : String = "claude-sonnet-4-5",
+      api_key : String = ENV["ANTHROPIC_API_KEY"]? || "",
+      base_url : String = "https://api.anthropic.com/v1",
+      timeout_seconds : Int32 = 90,
+      anthropic_version : String = Config::DEFAULT_ANTHROPIC_VERSION,
+    ) : self
+      new(
+        base_url: base_url,
+        model: model,
+        api_key: api_key,
+        timeout_seconds: timeout_seconds,
+        api_format: ApiFormat::Anthropic,
+        anthropic_version: anthropic_version
       )
     end
 
@@ -90,7 +112,8 @@ module LlmClient
       Message.new("tool", result.content, tool_call_id: call.id)
     end
 
-    # Sends a `/chat/completions` request with optional tool definitions.
+    # Sends a chat request (OpenAI `/chat/completions` or Anthropic `/messages`)
+    # with optional tool definitions.
     def chat(
       messages : Array(Message),
       tools : Array(ToolSpec) = [] of ToolSpec,
@@ -99,8 +122,14 @@ module LlmClient
     ) : CompletionResult
       raise Error.new("LLM provider not configured (check Base URL, Model, and API Key).") unless @config.ready?
 
-      body = build_request_body(messages, tools, temperature, max_tokens)
-      uri = URI.parse(endpoint_url("/chat/completions"))
+      if @config.anthropic?
+        body = build_anthropic_request_body(messages, tools, temperature, max_tokens)
+        uri = URI.parse(endpoint_url("/messages"))
+      else
+        body = build_request_body(messages, tools, temperature, max_tokens)
+        uri = URI.parse(endpoint_url("/chat/completions"))
+      end
+
       client = build_http_client(uri)
 
       begin
@@ -111,7 +140,12 @@ module LlmClient
           detail = extract_error_message(res.body)
           raise Error.new("LLM HTTP #{res.status_code}: #{detail}")
         end
-        parse_completion(res.body, parse_inline_tools: !tools.empty?)
+
+        if @config.anthropic?
+          parse_anthropic_completion(res.body)
+        else
+          parse_completion(res.body, parse_inline_tools: !tools.empty?)
+        end
       rescue ex : Error
         raise ex
       rescue ex
@@ -185,7 +219,7 @@ module LlmClient
 
     private def endpoint_url(suffix : String) : String
       base = @config.base_url.strip.rstrip('/')
-      if base.ends_with?("/chat/completions") && suffix == "/chat/completions"
+      if base.ends_with?(suffix)
         base
       else
         "#{base}#{suffix}"
@@ -204,7 +238,13 @@ module LlmClient
     private def auth_headers : HTTP::Headers
       h = HTTP::Headers.new
       key = @config.api_key.strip
-      h["Authorization"] = "Bearer #{key}" unless key.empty?
+      if @config.anthropic?
+        h["x-api-key"] = key unless key.empty?
+        ver = @config.anthropic_version.strip
+        h["anthropic-version"] = ver.empty? ? Config::DEFAULT_ANTHROPIC_VERSION : ver
+      else
+        h["Authorization"] = "Bearer #{key}" unless key.empty?
+      end
       ua = @config.user_agent.strip
       h["User-Agent"] = ua unless ua.empty?
       h
@@ -328,6 +368,155 @@ module LlmClient
       CompletionResult.new(content, calls, finish, p_tok, c_tok)
     rescue ex : JSON::ParseException
       raise Error.new("Invalid JSON from LLM provider: #{ex.message}")
+    end
+
+    private def build_anthropic_request_body(
+      messages : Array(Message),
+      tools : Array(ToolSpec),
+      temperature : Float64,
+      max_tokens : Int32,
+    ) : String
+      system_parts = [] of String
+      non_system = [] of Message
+      messages.each do |msg|
+        if msg.role == "system"
+          if c = msg.content
+            system_parts << c unless c.empty?
+          end
+        else
+          non_system << msg
+        end
+      end
+
+      JSON.build do |json|
+        json.object do
+          json.field "model", @config.model.strip
+          json.field "max_tokens", max_tokens
+          json.field "temperature", temperature
+          unless system_parts.empty?
+            json.field "system", system_parts.join("\n\n")
+          end
+
+          json.field "messages" do
+            json.array do
+              idx = 0
+              while idx < non_system.size
+                msg = non_system[idx]
+                if msg.role == "tool"
+                  # Group consecutive tool results into a single user message per Anthropic's API.
+                  json.object do
+                    json.field "role", "user"
+                    json.field "content" do
+                      json.array do
+                        while idx < non_system.size && non_system[idx].role == "tool"
+                          tmsg = non_system[idx]
+                          json.object do
+                            json.field "type", "tool_result"
+                            json.field "tool_use_id", tmsg.tool_call_id || ""
+                            json.field "content", tmsg.content || ""
+                          end
+                          idx += 1
+                        end
+                      end
+                    end
+                  end
+                  next
+                end
+
+                write_anthropic_message(json, msg)
+                idx += 1
+              end
+            end
+          end
+
+          unless tools.empty?
+            json.field "tools" do
+              json.array do
+                tools.each do |t|
+                  json.object do
+                    json.field "name", t.name
+                    json.field "description", t.description
+                    json.field "input_schema" do
+                      json.raw t.parameters_json
+                    end
+                  end
+                end
+              end
+            end
+            json.field "tool_choice" do
+              json.object { json.field "type", "auto" }
+            end
+          end
+        end
+      end
+    end
+
+    private def write_anthropic_message(json : JSON::Builder, msg : Message) : Nil
+      json.object do
+        json.field "role", msg.role
+        if msg.role == "assistant" && !msg.tool_calls.empty?
+          json.field "content" do
+            json.array do
+              if c = msg.content
+                unless c.empty?
+                  json.object do
+                    json.field "type", "text"
+                    json.field "text", c
+                  end
+                end
+              end
+              msg.tool_calls.each do |tc|
+                json.object do
+                  json.field "type", "tool_use"
+                  json.field "id", tc.id
+                  json.field "name", tc.name
+                  json.field "input" do
+                    raw_args = tc.arguments_json.strip
+                    json.raw(raw_args.empty? ? "{}" : raw_args)
+                  end
+                end
+              end
+            end
+          end
+        else
+          json.field "content", msg.content || ""
+        end
+      end
+    end
+
+    private def parse_anthropic_completion(raw_body : String) : CompletionResult
+      parsed = JSON.parse(raw_body)
+      blocks = parsed["content"]?.try(&.as_a?)
+      raise Error.new("Anthropic response missing content array.") unless blocks
+
+      text_parts = [] of String
+      calls = [] of ToolCall
+
+      blocks.each_with_index do |block, idx|
+        block_type = block["type"]?.try(&.as_s?)
+        case block_type
+        when "text"
+          if txt = block["text"]?.try(&.as_s?)
+            text_parts << txt
+          end
+        when "tool_use"
+          id = block["id"]?.try(&.as_s?) || "toolu_#{idx}"
+          name = block["name"]?.try(&.as_s?) || ""
+          next if name.empty?
+          input = block["input"]?
+          args_json = input ? input.to_json : "{}"
+          calls << ToolCall.new(id, name, args_json)
+        end
+      end
+
+      stop_reason = parsed["stop_reason"]?.try(&.as_s?) || "end_turn"
+      usage = parsed["usage"]?
+      in_tok = usage.try(&.["input_tokens"]?.try(&.as_i?)) || 0
+      out_tok = usage.try(&.["output_tokens"]?.try(&.as_i?)) || 0
+
+      CompletionResult.new(text_parts.join, calls, stop_reason, in_tok, out_tok)
+    rescue ex : JSON::ParseException
+      raise Error.new("Invalid JSON from Anthropic provider: #{ex.message}")
     end
 
     private def extract_error_message(body : String) : String

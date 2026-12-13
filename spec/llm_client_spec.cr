@@ -136,6 +136,109 @@ describe LlmClient::Client do
       server.close
     end
   end
+
+  it "auto-detects Anthropic format and completes multi-turn Messages API tool calling" do
+    auto_anthropic = LlmClient::Config.new(base_url: "https://api.anthropic.com/v1", model: "claude-sonnet-4-5", api_key: "sk-ant")
+    auto_anthropic.resolved_api_format.should eq(LlmClient::ApiFormat::Anthropic)
+
+    auto_openrouter = LlmClient::Config.new(base_url: "https://openrouter.ai/api/v1", model: "anthropic/claude-sonnet-4-5", api_key: "sk-or")
+    auto_openrouter.resolved_api_format.should eq(LlmClient::ApiFormat::OpenAI)
+
+    registry = LLM::ToolRegistry.new
+    registry.register(MultiplyTool)
+
+    requests = [] of JSON::Any
+    seen_api_key = ""
+    seen_version = ""
+
+    server = HTTP::Server.new do |ctx|
+      ctx.response.content_type = "application/json"
+      case ctx.request.path
+      when "/v1/messages"
+        seen_api_key = ctx.request.headers["x-api-key"]? || ""
+        seen_version = ctx.request.headers["anthropic-version"]? || ""
+        req = JSON.parse(ctx.request.body.try(&.gets_to_end) || "{}")
+        requests << req
+
+        if requests.size == 1
+          ctx.response.print({
+            "id"          => "msg_1",
+            "type"        => "message",
+            "role"        => "assistant",
+            "stop_reason" => "tool_use",
+            "content"     => [
+              {"type" => "text", "text" => "Calculating..."},
+              {"type" => "tool_use", "id" => "toolu_1", "name" => "multiply", "input" => {"a" => 6, "b" => 7}},
+            ],
+            "usage" => {"input_tokens" => 25, "output_tokens" => 12},
+          }.to_json)
+        else
+          ctx.response.print({
+            "id"          => "msg_2",
+            "type"        => "message",
+            "role"        => "assistant",
+            "stop_reason" => "end_turn",
+            "content"     => [
+              {"type" => "text", "text" => "6 * 7 is 42."},
+            ],
+            "usage" => {"input_tokens" => 40, "output_tokens" => 8},
+          }.to_json)
+        end
+      else
+        ctx.response.status_code = 404
+      end
+    end
+
+    addr = server.bind_tcp("127.0.0.1", 0)
+    spawn { server.listen }
+
+    begin
+      client = LlmClient::Client.anthropic(
+        model: "claude-sonnet-4-5",
+        api_key: "sk-ant-test",
+        base_url: "http://127.0.0.1:#{addr.port}/v1"
+      )
+
+      messages = [
+        LlmClient::Message.new("system", "You are concise."),
+        LlmClient::Message.new("user", "What is 6 * 7?"),
+      ]
+
+      turn1 = client.chat(messages, tools: registry)
+      seen_api_key.should eq("sk-ant-test")
+      seen_version.should eq(LlmClient::Config::DEFAULT_ANTHROPIC_VERSION)
+      turn1.content.should eq("Calculating...")
+      turn1.finish_reason.should eq("tool_use")
+      turn1.prompt_tokens.should eq(25)
+      turn1.completion_tokens.should eq(12)
+      turn1.tool_calls.size.should eq(1)
+      turn1.tool_calls.first.id.should eq("toolu_1")
+
+      # Verify request 1 had top-level system and flat input_schema tools
+      requests[0]["system"].as_s.should eq("You are concise.")
+      requests[0]["tools"][0]["name"].as_s.should eq("multiply")
+      requests[0]["tools"][0]["input_schema"]["properties"]["a"]["type"].as_s.should eq("integer")
+
+      # Append assistant tool_calls + tool result and send turn 2
+      messages << LlmClient::Message.new("assistant", turn1.content, tool_calls: turn1.tool_calls)
+      messages << client.execute_tool_call(turn1.tool_calls.first, registry)
+
+      turn2 = client.chat(messages, tools: registry)
+      turn2.content.should eq("6 * 7 is 42.")
+      turn2.finish_reason.should eq("end_turn")
+
+      # Verify request 2 serialized assistant tool_use and user tool_result blocks
+      req2_msgs = requests[1]["messages"].as_a
+      req2_msgs[1]["role"].as_s.should eq("assistant")
+      req2_msgs[1]["content"][1]["type"].as_s.should eq("tool_use")
+      req2_msgs[2]["role"].as_s.should eq("user")
+      req2_msgs[2]["content"][0]["type"].as_s.should eq("tool_result")
+      req2_msgs[2]["content"][0]["tool_use_id"].as_s.should eq("toolu_1")
+      req2_msgs[2]["content"][0]["content"].as_s.should eq("42")
+    ensure
+      server.close
+    end
+  end
 end
 
 class MultiplyTool
